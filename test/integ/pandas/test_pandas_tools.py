@@ -48,6 +48,36 @@ sf_connector_version_df = LazyVar(
 )
 
 
+def assert_result_equals(
+    cnx: SnowflakeConnection,
+    num_of_chunks: int,
+    sql: str,
+    expected_data: list[tuple[Any, ...]],
+):
+    if num_of_chunks == 1:
+        # Note: since we used one chunk order is conserved
+        assert cnx.cursor().execute(sql).fetchall() == expected_data
+    else:
+        # Note: since we used more than one chunk order is NOT conserved
+        assert set(cnx.cursor().execute(sql).fetchall()) == set(expected_data)
+
+
+def test_fix_snow_746341(
+    conn_cnx: Callable[..., Generator[SnowflakeConnection, None, None]],
+):
+    cat = '"cat"'
+    df = pandas.DataFrame([[1], [2]], columns=[f"col_'{cat}'"])
+    table_name = random_string(5, "snow746341_")
+    with conn_cnx() as conn:
+        write_pandas(
+            conn, df, table_name, auto_create_table=True, table_type="temporary"
+        )
+        assert conn.cursor().execute(f'select * from "{table_name}"').fetchall() == [
+            (1,),
+            (2,),
+        ]
+
+
 @pytest.mark.parametrize("quote_identifiers", [True, False])
 @pytest.mark.parametrize("auto_create_table", [True, False])
 @pytest.mark.parametrize("index", [False])
@@ -351,11 +381,7 @@ def test_location_building_db_schema(conn_cnx, quote_identifiers: bool):
 
         def mocked_execute(*args, **kwargs):
             if len(args) >= 1 and args[0].startswith("COPY INTO"):
-                location = args[0].split(" ")[2]
-                if quote_identifiers:
-                    assert location == '"database"."schema"."table"'
-                else:
-                    assert location == "database.schema.table"
+                assert kwargs["params"][0] == expected_location
             cur = SnowflakeCursor(cnx)
             cur._result = iter([])
             return cur
@@ -621,7 +647,7 @@ def test_auto_create_table_similar_column_names(
 
 
 def test_all_pandas_types(
-    conn_cnx: Callable[..., Generator[SnowflakeConnection, None, None]]
+    conn_cnx: Callable[..., Generator[SnowflakeConnection, None, None]],
 ):
     table_name = random_string(5, "all_types_")
     datetime_with_tz = datetime(
@@ -676,5 +702,103 @@ def test_all_pandas_types(
                 #  JIRA https://snowflakecomputing.atlassian.net/browse/SNOW-507644
                 assert row["timestamp_tz"] is not None
                 assert row["timestamp_ntz"] is not None
+        finally:
+            cnx.execute_string(drop_sql)
+
+
+
+@pytest.mark.parametrize("object_type", ["STAGE", "FILE FORMAT"])
+def test_no_create_internal_object_privilege_in_target_schema(
+    conn_cnx: Callable[..., Generator[SnowflakeConnection, None, None]],
+    caplog,
+    object_type,
+):
+    source_schema = random_string(5, "source_schema_")
+    target_schema = random_string(5, "target_schema_no_create_")
+    table = random_string(5, "table_")
+    select_sql = f"select * from {target_schema}.{table}"
+
+    with conn_cnx() as cnx:
+        try:
+            cnx.execute_string(f"create or replace schema {source_schema}")
+            cnx.execute_string(f"create or replace schema {target_schema}")
+            original_execute = SnowflakeCursor.execute
+
+            def mock_execute(*args, **kwargs):
+                if (
+                    f"CREATE TEMP {object_type}" in args[0]
+                    and "target_schema_no_create_" in kwargs["params"][0]
+                ):
+                    raise ProgrammingError("Cannot create temp object in target schema")
+                cursor = cnx.cursor()
+                original_execute(cursor, *args, **kwargs)
+                return cursor
+
+            with mock.patch(
+                "snowflake.connector.cursor.SnowflakeCursor.execute",
+                side_effect=mock_execute,
+            ):
+                with caplog.at_level("DEBUG"):
+                    success, num_of_chunks, _, _ = write_pandas(
+                        cnx,
+                        sf_connector_version_df.get(),
+                        table,
+                        database=cnx.database,
+                        schema=target_schema,
+                        auto_create_table=True,
+                        quote_identifiers=False,
+                    )
+
+            assert "Fall back to use current schema" in caplog.text
+            assert success
+            assert_result_equals(
+                cnx, num_of_chunks, select_sql, sf_connector_version_data
+            )
+        finally:
+            cnx.execute_string(f"drop schema if exists {source_schema}")
+            cnx.execute_string(f"drop schema if exists {target_schema}")
+
+
+def test_write_pandas_with_on_error(
+    conn_cnx: Callable[..., Generator[SnowflakeConnection, None, None]],
+):
+    """Tests whether overwriting table using a Pandas DataFrame works as expected."""
+    random_table_name = random_string(5, "userspoints_")
+    df_data = [("Dash", 50)]
+    df = pandas.DataFrame(df_data, columns=["name", "points"])
+
+    table_name = random_table_name
+    col_id = "id"
+    col_name = "name"
+    col_points = "points"
+
+    create_sql = (
+        f"CREATE OR REPLACE TABLE {table_name}"
+        f"({col_name} STRING, {col_points} INT, {col_id} INT AUTOINCREMENT)"
+    )
+
+    select_count_sql = f"SELECT count(*) FROM {table_name}"
+    drop_sql = f"DROP TABLE IF EXISTS {table_name}"
+    with conn_cnx() as cnx:  # type: SnowflakeConnection
+        cnx.execute_string(create_sql)
+        try:
+            # Write dataframe with 1 row
+            success, nchunks, nrows, _ = write_pandas(
+                cnx,
+                df,
+                random_table_name,
+                quote_identifiers=False,
+                auto_create_table=False,
+                overwrite=True,
+                index=True,
+                on_error="continue",
+            )
+            # Check write_pandas output
+            assert success
+            assert nchunks == 1
+            assert nrows == 1
+            result = cnx.cursor(DictCursor).execute(select_count_sql).fetchone()
+            # Check number of rows
+            assert result["COUNT(*)"] == 1
         finally:
             cnx.execute_string(drop_sql)
